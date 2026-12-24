@@ -2,8 +2,9 @@
 /**
  * BindingDB MCP Server
  * Single-tool server providing access to BindingDB binding affinity data
- * for drug-target interactions, compound search, and target information.
+ * for target and compound structure queries.
  */
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, } from '@modelcontextprotocol/sdk/types.js';
@@ -25,7 +26,7 @@ function err(msg) {
 // ---------------------------------------------------------------------------
 // API client
 // ---------------------------------------------------------------------------
-const BASE_URL = 'https://www.bindingdb.org/axis2/services/BDBService';
+const BASE_URL = 'https://www.bindingdb.org/rest';
 const api = axios.create({
     baseURL: BASE_URL,
     timeout: 30000,
@@ -34,127 +35,61 @@ const api = axios.create({
         'User-Agent': 'BindingDB-MCP-Server/1.0.0',
     },
 });
-// ---------------------------------------------------------------------------
-// Method handlers
-// ---------------------------------------------------------------------------
-async function getLigandsByTarget(args) {
-    const uniprotId = args.uniprot_id;
-    if (!uniprotId)
-        return err('uniprot_id is required');
-    const affinityType = args.affinity_type || 'IC50';
-    const affinityCutoff = args.affinity_cutoff || 10000;
-    const res = await api.get('/getLigandsByUniprotID', {
-        params: {
-            uniprot_id: uniprotId,
-            affinity_type: affinityType,
-            affinity_cutoff: affinityCutoff,
-            response: 'json',
-        },
-    });
-    return txt(res.data);
+async function request(path, options) {
+    // BindingDB intermittently returns HTTP 200 with an empty body. A valid
+    // zero-result response is JSON with an empty measurements array.
+    const response = await api.get(path, options);
+    if (response.status === 200 && typeof response.data === 'string' && !response.data.trim()) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+        return api.get(path, options);
+    }
+    return response;
 }
-async function searchByName(args) {
-    const compoundName = args.compound_name;
-    if (!compoundName)
-        return err('compound_name is required');
-    const limit = args.limit || 50;
-    const res = await api.get('/getAffinitiesByCompoundName', {
+function records(value) {
+    if (!Array.isArray(value) || value.some(row => !row || typeof row !== 'object' || Array.isArray(row))) {
+        throw new Error('Invalid BindingDB response. Expected an array of measurements.');
+    }
+    return value;
+}
+async function getLigandsByTarget(args) {
+    if (!args.uniprot_id)
+        return err('uniprot_id is required');
+    const type = args.method === 'get_ki_by_target' ? 'Ki' : args.affinity_type ?? 'IC50';
+    const { data } = await request('/getLigandsByUniprots', {
         params: {
-            compound_name: compoundName,
-            response: 'json',
-            max_results: limit,
+            uniprot: args.uniprot_id,
+            cutoff: args.affinity_cutoff ?? 10000,
+            response: 'application/json',
         },
     });
-    return txt(res.data);
+    const result = data?.getLindsByUniprotsResponse ?? data?.getLigandsByUniprotsResponse;
+    const rows = records(result?.affinities);
+    if (rows.some(row => typeof row.affinity_type !== 'string'))
+        return err('Missing BindingDB affinity type');
+    const affinities = rows.filter(row => String(row.affinity_type).toLowerCase() === String(type).toLowerCase());
+    return txt({ uniprot_id: args.uniprot_id, affinity_type: type, affinities });
 }
 async function searchBySmiles(args) {
-    const smiles = args.smiles;
-    if (!smiles)
+    if (!args.smiles)
         return err('smiles is required');
-    const similarity = args.similarity || 90;
-    const limit = args.limit || 50;
-    const res = await api.get('/getAffinitiesByBEI', {
+    const { data } = await request('/getTargetByCompound', {
         params: {
-            SMILES: smiles,
-            similarity,
-            response: 'json',
-            max_results: limit,
+            smiles: args.smiles,
+            cutoff: (args.similarity ?? 90) / 100,
+            response: 'application/json',
         },
     });
-    return txt(res.data);
+    const rows = records(data?.getLindsByUniprotResponse?.['bdb.affinities'] ?? data?.getTargetByCompoundResponse?.affinities);
+    const affinities = rows.slice(0, args.limit ?? 50);
+    return txt({ affinities, total: rows.length, truncated: affinities.length < rows.length });
 }
-async function getTargetInfo(args) {
-    const uniprotId = args.uniprot_id;
-    if (!uniprotId)
-        return err('uniprot_id is required');
-    const res = await api.get('/getTargetByUniprotID', {
-        params: {
-            uniprot_id: uniprotId,
-            response: 'json',
-        },
-    });
-    return txt(res.data);
-}
-async function getLigandInfo(args) {
-    const monomerId = args.monomerid;
-    if (!monomerId)
-        return err('monomerid is required');
-    const res = await api.get('/getLigandByMONOMERID', {
-        params: {
-            monomerid: monomerId,
-            response: 'json',
-        },
-    });
-    return txt(res.data);
-}
-async function searchByTargetName(args) {
-    const targetName = args.target_name;
-    if (!targetName)
-        return err('target_name is required');
-    const affinityType = args.affinity_type || 'IC50';
-    const affinityCutoff = args.affinity_cutoff || 10000;
-    const res = await api.get('/getLigandsByTargetName', {
-        params: {
-            target_name: targetName,
-            affinity_type: affinityType,
-            affinity_cutoff: affinityCutoff,
-            response: 'json',
-        },
-    });
-    return txt(res.data);
-}
-async function getKiByTarget(args) {
-    const uniprotId = args.uniprot_id;
-    if (!uniprotId)
-        return err('uniprot_id is required');
-    const cutoff = args.affinity_cutoff || 10000;
-    const res = await api.get('/getKiByUniprotID', {
-        params: {
-            uniprot_id: uniprotId,
-            cutoff,
-            response: 'json',
-        },
-    });
-    return txt(res.data);
-}
-// ---------------------------------------------------------------------------
-// Server setup
-// ---------------------------------------------------------------------------
-const METHODS = [
-    'get_ligands_by_target',
-    'search_by_name',
-    'search_by_smiles',
-    'get_target_info',
-    'get_ligand_info',
-    'search_by_target_name',
-    'get_ki_by_target',
-];
+const METHODS = ['get_ligands_by_target', 'get_ki_by_target', 'search_by_smiles'];
 const server = new Server({ name: 'bindingdb-server', version: '1.0.0' }, { capabilities: { tools: {} } });
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
+const catalog = {
     tools: [
         {
             name: 'bindingdb_data',
-            description: 'Query BindingDB for binding affinity data including drug-target interactions, compound search by name or structure, target protein information, and Ki/IC50/Kd/EC50 measurements. Choose a method and supply its parameters. Note: The BindingDB API may be intermittently unavailable.',
+            description: 'Retrieve BindingDB measurements by UniProt accession or search by compound structure.',
             inputSchema: {
                 type: 'object',
                 properties: {
@@ -163,82 +98,63 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
                         enum: METHODS,
                         description: [
                             'get_ligands_by_target - Get compounds binding a target protein by UniProt ID',
-                            'search_by_name - Search compounds by name (e.g., "imatinib")',
                             'search_by_smiles - Search by SMILES structure with Tanimoto similarity',
-                            'get_target_info - Get target protein info by UniProt ID',
-                            'get_ligand_info - Get ligand details by BindingDB monomer ID',
-                            'search_by_target_name - Search by target name instead of UniProt ID',
                             'get_ki_by_target - Get Ki values specifically for a target',
                         ].join('\n'),
                     },
                     uniprot_id: {
-                        type: 'string',
-                        description: 'UniProt accession (e.g., "P00519"). For get_ligands_by_target, get_target_info, get_ki_by_target.',
-                    },
-                    compound_name: {
-                        type: 'string',
-                        description: 'Compound/drug name (e.g., "imatinib"). For search_by_name.',
+                        type: 'string', pattern: '\\S',
+                        description: 'UniProt accession (e.g., "P00519"). For get_ligands_by_target, get_ki_by_target.',
                     },
                     smiles: {
-                        type: 'string',
+                        type: 'string', pattern: '\\S',
                         description: 'SMILES string for structure search. For search_by_smiles.',
-                    },
-                    target_name: {
-                        type: 'string',
-                        description: 'Target protein name (e.g., "ABL1"). For search_by_target_name.',
-                    },
-                    monomerid: {
-                        type: 'string',
-                        description: 'BindingDB monomer ID. For get_ligand_info.',
                     },
                     affinity_type: {
                         type: 'string',
                         enum: ['Ki', 'Kd', 'IC50', 'EC50'],
-                        description: 'Type of affinity measurement (default: IC50). For get_ligands_by_target, search_by_target_name.',
+                        description: 'Type of affinity measurement (default: IC50). For get_ligands_by_target.',
                     },
                     affinity_cutoff: {
-                        type: 'number',
-                        description: 'Max affinity value in nM (default: 10000). For get_ligands_by_target, search_by_target_name, get_ki_by_target.',
+                        type: 'integer', minimum: 1,
+                        description: 'Max affinity value in nM (default: 10000). For get_ligands_by_target, get_ki_by_target.',
                     },
                     similarity: {
-                        type: 'number',
+                        type: 'number', minimum: 1, maximum: 100,
                         description: 'Tanimoto similarity threshold 1-100 (default: 90). For search_by_smiles.',
                     },
                     limit: {
-                        type: 'number',
-                        description: 'Max results (default: 50). For search_by_name, search_by_smiles.',
+                        type: 'integer', minimum: 1, maximum: 1000,
+                        description: 'Max results (default: 50). For search_by_smiles.',
                     },
                 },
                 required: ['method'],
+                additionalProperties: false,
             },
         },
     ],
-}));
+};
+const validate = new AjvJsonSchemaValidator().getValidator(catalog.tools[0].inputSchema);
+server.setRequestHandler(ListToolsRequestSchema, async () => catalog);
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
     if (request.params.name !== 'bindingdb_data') {
         return err(`Unknown tool: ${request.params.name}`);
     }
     const args = (request.params.arguments ?? {});
-    const method = args.method;
+    const check = validate(args);
+    if (!check.valid)
+        return err(check.errorMessage);
+    const allowed = args.method === 'search_by_smiles'
+        ? ['method', 'smiles', 'similarity', 'limit']
+        : ['method', 'uniprot_id', 'affinity_type', 'affinity_cutoff'];
+    const invalid = Object.keys(args).find(key => !allowed.includes(key));
+    if (invalid)
+        return err('Unexpected parameter: ' + invalid);
+    if (args.method === 'get_ki_by_target' && args.affinity_type && args.affinity_type !== 'Ki') {
+        return err('get_ki_by_target requires Ki');
+    }
     try {
-        switch (method) {
-            case 'get_ligands_by_target':
-                return await getLigandsByTarget(args);
-            case 'search_by_name':
-                return await searchByName(args);
-            case 'search_by_smiles':
-                return await searchBySmiles(args);
-            case 'get_target_info':
-                return await getTargetInfo(args);
-            case 'get_ligand_info':
-                return await getLigandInfo(args);
-            case 'search_by_target_name':
-                return await searchByTargetName(args);
-            case 'get_ki_by_target':
-                return await getKiByTarget(args);
-            default:
-                return err(`Unknown method: ${method}. Valid: ${METHODS.join(', ')}`);
-        }
+        return args.method === 'search_by_smiles' ? await searchBySmiles(args) : await getLigandsByTarget(args);
     }
     catch (e) {
         const axErr = e;

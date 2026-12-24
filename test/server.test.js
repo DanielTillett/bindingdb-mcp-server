@@ -1,0 +1,44 @@
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const client = new Client({ name: 'test', version: '1' });
+before(async () => {
+  await client.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', './fixtures/api.js', 'build/index.js'],
+  }));
+  const { tools } = await client.listTools();
+  assert.ok(tools.some(tool => tool.name === 'bindingdb_data'));
+});
+after(() => client.close());
+
+async function call(method, args) {
+  const result = await client.callTool({ name: 'bindingdb_data', arguments: { method, ...args } });
+  const text = result.content[0].text;
+  if (result.isError) throw new Error(text);
+  return JSON.parse(text);
+}
+
+test('preserves measurement qualifiers and filters by type', async () => {
+  const result = await call('get_ki_by_target', { uniprot_id: 'example' });
+  assert.deepEqual(result.affinities, [{ affinity_type: 'Ki', affinity: '>1' }]);
+  await assert.rejects(call('get_ki_by_target', { uniprot_id: 'example', affinity_cutoff: 0 }), /affinity_cutoff/);
+});
+
+test('distinguishes an empty list from an empty response', async () => {
+  assert.deepEqual((await call('get_ligands_by_target', { uniprot_id: 'none' })).affinities, []);
+  await assert.rejects(call('get_ligands_by_target', { uniprot_id: 'empty' }), /Invalid BindingDB/);
+});
+
+test('converts percentage inputs and exposes truncation', async () => {
+  const result = await call('search_by_smiles', { smiles: 'example', similarity: 85, limit: 1 });
+  assert.equal(result.truncated, true);
+  assert.equal(result.affinities.length, 1);
+});
+
+test('retries a transient empty HTTP 200 response once', async () => {
+  const result = await call('get_ki_by_target', { uniprot_id: 'transient' });
+  assert.equal(result.affinities.length, 1);
+});
