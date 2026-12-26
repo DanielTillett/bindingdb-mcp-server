@@ -42,3 +42,9 @@ test('retries a transient empty HTTP 200 response once', async () => {
   const result = await call('get_ki_by_target', { uniprot_id: 'transient' });
   assert.equal(result.affinities.length, 1);
 });
+
+test('counts incomplete matching rows without dropping usable measurements', async () => {
+  const result = await call('get_ligands_by_target', { uniprot_id: 'partial' });
+  assert.equal(result.incomplete_count, 1);
+  assert.deepEqual(result.affinities, [{ affinity_type: 'IC50', affinity: '2' }]);
+});

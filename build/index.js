@@ -64,10 +64,14 @@ async function getLigandsByTarget(args) {
     });
     const result = data?.getLindsByUniprotsResponse ?? data?.getLigandsByUniprotsResponse;
     const rows = records(result?.affinities);
-    if (rows.some(row => typeof row.affinity_type !== 'string'))
-        return err('Missing BindingDB affinity type');
-    const affinities = rows.filter(row => String(row.affinity_type).toLowerCase() === String(type).toLowerCase());
-    return txt({ uniprot_id: args.uniprot_id, affinity_type: type, affinities });
+    const selected = rows.filter(row => typeof row.affinity_type === 'string' &&
+        row.affinity_type.toLowerCase() === String(type).toLowerCase());
+    const affinities = selected.filter(row => row.affinity != null && String(row.affinity).trim());
+    const incomplete = selected.length - affinities.length +
+        rows.filter(row => typeof row.affinity_type !== 'string' || !row.affinity_type.trim()).length;
+    if (incomplete && !affinities.length)
+        return err('Incomplete BindingDB measurement');
+    return txt({ uniprot_id: args.uniprot_id, affinity_type: type, affinities, incomplete_count: incomplete });
 }
 async function searchBySmiles(args) {
     if (!args.smiles)
