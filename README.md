@@ -61,4 +61,6 @@ Pass one of these values in `method`. Use `tools/list` to check the input schema
 
 The `bindingdb_data` tool uses [BindingDB REST](https://www.bindingdb.org/rwd/bind/BindingDBRESTfulAPI.jsp). The target methods `get_ligands_by_target` and `get_ki_by_target` require `uniprot_id`. The former defaults to IC50. The server forwards the affinity cutoff in nM and preserves reported qualifiers. An empty list cannot distinguish an unknown accession from a target without data.
 
-`search_by_smiles` accepts a similarity percentage and reports whether the returned list was truncated. Name, monomer and target detail lookups from the previous server are omitted because they lacked documented endpoints. An empty HTTP 200 body is retried once. Persistent empty bodies and malformed data are errors.
+`search_by_smiles` accepts a similarity percentage and reports whether the returned list was truncated. Name, monomer and target detail lookups from the previous server are omitted because they lacked documented endpoints.
+
+If an HTTP 200 response has an empty body, incomplete JSON, a missing measurements array or a malformed row, the server retries up to twice. It waits 0.5 seconds before the first retry and 1 second before the second. All attempts share a 40-second deadline. Persistent failures return an error. A valid empty array returns zero results immediately. Explicit provider errors and retry instructions stop the lookup.

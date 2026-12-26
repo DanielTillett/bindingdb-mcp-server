@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { calls, callSignal } from './call-scope.js';
 /**
  * BindingDB MCP Server
  * Single-tool server providing access to BindingDB binding affinity data
@@ -9,6 +10,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, } from '@modelcontextprotocol/sdk/types.js';
 import axios from 'axios';
+import { setTimeout as wait } from 'node:timers/promises';
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -35,35 +37,48 @@ const api = axios.create({
         'User-Agent': 'BindingDB-MCP-Server/1.0.0',
     },
 });
-async function request(path, options) {
-    // BindingDB intermittently returns HTTP 200 with an empty body. A valid
-    // zero-result response is JSON with an empty measurements array.
-    const response = await api.get(path, options);
-    if (response.status === 200 && typeof response.data === 'string' && !response.data.trim()) {
-        await new Promise(resolve => setTimeout(resolve, 500));
-        return api.get(path, options);
+async function getMeasurements(path, params) {
+    // BindingDB can return an empty or incomplete HTTP 200. Keep all attempts
+    // inside the caller's 45-second timeout and never interpret it as no hits.
+    const signal = callSignal(AbortSignal.timeout(40000));
+    for (let attempt = 0;; attempt++) {
+        const { data, headers, status } = await api.get(path, { params, signal });
+        const result = path === '/getLigandsByUniprots'
+            ? data?.getLindsByUniprotsResponse ?? data?.getLigandsByUniprotsResponse
+            : data?.getLindsByUniprotResponse ?? data?.getTargetByCompoundResponse;
+        if (data?.error || result?.error || headers?.['retry-after'] != null) {
+            throw new Error('Invalid BindingDB response. Provider reported an error or requested a delay.');
+        }
+        const rows = path === '/getTargetByCompound'
+            ? result?.['bdb.affinities'] ?? result?.affinities
+            : result?.affinities;
+        let reason = 'Missing measurements array';
+        if (Array.isArray(rows)) {
+            if (rows.every(row => row && typeof row === 'object' && !Array.isArray(row)))
+                return rows;
+            reason = 'Invalid measurement row';
+        }
+        else if (typeof data === 'string') {
+            const text = data.trim();
+            if (text && !text.startsWith('{'))
+                throw new Error('Invalid BindingDB response. Expected JSON.');
+            reason = text ? 'Malformed JSON' : 'Empty body';
+        }
+        if (status !== 200 || attempt >= 2) {
+            throw new Error(`Invalid BindingDB response. ${reason}. Attempts: ${attempt + 1}.`);
+        }
+        await wait(500 * 2 ** attempt, undefined, { signal });
     }
-    return response;
-}
-function records(value) {
-    if (!Array.isArray(value) || value.some(row => !row || typeof row !== 'object' || Array.isArray(row))) {
-        throw new Error('Invalid BindingDB response. Expected an array of measurements.');
-    }
-    return value;
 }
 async function getLigandsByTarget(args) {
     if (!args.uniprot_id)
         return err('uniprot_id is required');
     const type = args.method === 'get_ki_by_target' ? 'Ki' : args.affinity_type ?? 'IC50';
-    const { data } = await request('/getLigandsByUniprots', {
-        params: {
-            uniprot: args.uniprot_id,
-            cutoff: args.affinity_cutoff ?? 10000,
-            response: 'application/json',
-        },
+    const rows = await getMeasurements('/getLigandsByUniprots', {
+        uniprot: args.uniprot_id,
+        cutoff: args.affinity_cutoff ?? 10000,
+        response: 'application/json',
     });
-    const result = data?.getLindsByUniprotsResponse ?? data?.getLigandsByUniprotsResponse;
-    const rows = records(result?.affinities);
     const selected = rows.filter(row => typeof row.affinity_type === 'string' &&
         row.affinity_type.toLowerCase() === String(type).toLowerCase());
     const affinities = selected.filter(row => row.affinity != null && String(row.affinity).trim());
@@ -76,14 +91,11 @@ async function getLigandsByTarget(args) {
 async function searchBySmiles(args) {
     if (!args.smiles)
         return err('smiles is required');
-    const { data } = await request('/getTargetByCompound', {
-        params: {
-            smiles: args.smiles,
-            cutoff: (args.similarity ?? 90) / 100,
-            response: 'application/json',
-        },
+    const rows = await getMeasurements('/getTargetByCompound', {
+        smiles: args.smiles,
+        cutoff: (args.similarity ?? 90) / 100,
+        response: 'application/json',
     });
-    const rows = records(data?.getLindsByUniprotResponse?.['bdb.affinities'] ?? data?.getTargetByCompoundResponse?.affinities);
     const affinities = rows.slice(0, args.limit ?? 50);
     return txt({ affinities, total: rows.length, truncated: affinities.length < rows.length });
 }
@@ -140,7 +152,7 @@ const catalog = {
 };
 const validate = new AjvJsonSchemaValidator().getValidator(catalog.tools[0].inputSchema);
 server.setRequestHandler(ListToolsRequestSchema, async () => catalog);
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+server.setRequestHandler(CallToolRequestSchema, async (request, extra) => calls.run(extra.signal, async () => {
     if (request.params.name !== 'bindingdb_data') {
         return err(`Unknown tool: ${request.params.name}`);
     }
@@ -170,7 +182,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
         return err(e instanceof Error ? e.message : String(e));
     }
-});
+}));
 async function main() {
     const transport = new StdioServerTransport();
     await server.connect(transport);
